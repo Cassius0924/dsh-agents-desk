@@ -24,6 +24,7 @@ if (screenshots) await mkdir(screenshots, { recursive: true })
 // All workspace/model responses below are test fixtures, not a live DSH session.
 const root = '/fixture/project'
 const path = `${root}/AGENTS.md`
+const nestedPath = `${root}/sub/AGENTS.md`
 const globalPath = '/fixture/home/.dsh/AGENTS.md'
 const globalContent = '# Global rules\nUse concise explanations.\n'
 const backup = `${path}.bak-20260101-000000`
@@ -43,7 +44,7 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/') {
     const language = url.searchParams.get('lang') === 'zh' ? 'zh' : 'en'
     res.setHeader('content-type', 'text/html')
-    res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{--dsw-alias-label-primary:#202020;--dsw-alias-label-secondary:#555;--dsw-alias-label-tertiary:#666;--dsw-alias-bg-base:#fff;}body{margin:0;background:var(--dsw-alias-bg-base,#fff)}.gY7AlW_options{background:var(--dsw-alias-bg-layer-2,#f3f4f6);box-sizing:border-box;width:100%;max-width:1000px;margin-inline:auto;padding:24px}</style></head><body><div class="gY7AlW_options"><div id="root"></div></div><script src="/react.js"></script><script src="/react-dom.js"></script><script>window.__ModuleLoader__={load({factory}){window.plugin=factory(()=>React)}};</script><script src="/client.js"></script><script>let Section;plugin.apply({effect:fn=>fn(),locale:{register(){},bind:()=>key=>plugin.DICTS.${language}[key]||key},slots:{inject:(_s,fn)=>fn(),register:(_s,C)=>Section=C}});ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(Section));</script></body></html>`)
+    res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{--dsw-alias-label-primary:#202020;--dsw-alias-label-secondary:#555;--dsw-alias-label-tertiary:#666;--dsw-alias-bg-base:#fff;}body{margin:0;background:var(--dsw-alias-bg-base,#fff)}.gY7AlW_options{background:var(--dsw-alias-bg-layer-2,#f3f4f6);box-sizing:border-box;width:100%;max-width:1000px;margin-inline:auto;padding:24px}</style></head><body><div class="gY7AlW_options"><div id="root"></div></div><script src="/react.js"></script><script src="/react-dom.js"></script><script>window.__ModuleLoader__={load({factory}){window.plugin=factory(()=>React)}};</script><script src="/client.js"></script><script>let Section;plugin.apply({effect:fn=>fn(),locale:{register(){},bind:()=>key=>plugin.DICTS.${language}[key]||key},slots:{inject:(_s,fn)=>fn(),register:(_s,C)=>Section=C}});window.deskRoot=ReactDOM.createRoot(document.getElementById('root'));window.deskRoot.render(React.createElement(Section));</script></body></html>`)
     return
   }
   res.setHeader('content-type', 'application/json')
@@ -58,8 +59,8 @@ const server = createServer(async (req, res) => {
   switch (url.pathname.replace('/api/agents-desk', '')) {
     case '/workspaces': data = { workspaces: [{ id: 'w', path: root, title: 'Fixture' }], defaultCwd: root }; break
     case '/health': data = { version: '0.2.0', capabilities: { fs: true, llm: true, agentDefaultModel: true } }; break
-    case '/scopes': data = { scopes: [scope(globalPath, '$DSH_HOME/AGENTS.md', 'user-global'), scope(path, 'AGENTS.md'), scope(`${root}/sub/AGENTS.md`, 'sub/AGENTS.md')] }; break
-    case '/chain': data = { budget: { limit: 65536, used: 500, remaining: 65036 }, rows: [{ ...scope(globalPath, '$DSH_HOME/AGENTS.md'), status: 'loaded', included: 100 }, { ...scope(path, 'AGENTS.md'), status: 'loaded', included: 14 }], dynamic: [], assumptions: { source: 'defaults' } }; break
+    case '/scopes': data = { scopes: [scope(globalPath, '$DSH_HOME/AGENTS.md', 'user-global'), scope(path, 'AGENTS.md'), scope(nestedPath, 'sub/AGENTS.md', 'subdir')] }; break
+    case '/chain': data = { budget: { limit: 65536, used: 500, remaining: 65036 }, rows: [{ ...scope(globalPath, '$DSH_HOME/AGENTS.md'), status: 'loaded', included: 100 }, { ...scope(path, 'AGENTS.md'), status: 'loaded', included: 14 }], dynamic: [{ ...scope(nestedPath, 'sub/AGENTS.md', 'subdir'), status: 'dynamic' }], assumptions: { source: 'defaults' } }; break
     case '/file':
       if (req.method === 'POST') {
         saveCalls += 1
@@ -142,6 +143,7 @@ try {
   await page.getByText('Computing the diff…', { exact: true }).waitFor()
   await page.getByRole('tabpanel').getByRole('button', { name: 'Close', exact: true }).click()
   assert.equal(await page.getByText('Computing the diff…', { exact: true }).count(), 0, 'closing a pending diff must clear its loading state')
+  holdDiff = false
   console.log('PASS browser closes pending diff')
 
   await page.getByRole('tab', { name: 'Editor', exact: true }).click()
@@ -315,6 +317,94 @@ try {
   await page.getByRole('button', { name: 'Retry', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('textarea')?.value === 'saved with the recovered version\n')
   console.log('PASS malformed file reads report an error and can be retried')
+
+  const editorTab = page.getByRole('tab', { name: 'Editor', exact: true })
+  const historyTab = page.getByRole('tab', { name: /history/i })
+  const viewDiff = page.getByRole('button', { name: 'View diff', exact: true })
+  const isDiffRequest = request => new URL(request.url()).pathname === '/api/agents-desk/history/diff'
+  await historyTab.click()
+  holdDiff = true
+  const openedDiff = page.waitForRequest(isDiffRequest)
+  const cancelledOnTabChange = page.waitForEvent('requestfailed', isDiffRequest)
+  await viewDiff.click()
+  await openedDiff
+  await editorTab.click()
+  await cancelledOnTabChange
+  holdDiff = false
+  await historyTab.click()
+  await viewDiff.waitFor()
+  console.log('PASS leaving history cancels the pending diff and returns to the list')
+
+  await page.route('**/api/agents-desk/history/diff?*', route => route.fulfill({ json: {} }), { times: 1 })
+  await viewDiff.click()
+  await page.getByRole('alert').getByText('Invalid response from the host', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page.getByText('No difference from the current content', { exact: true }).waitFor()
+  console.log('PASS malformed diff responses stay recoverable in history')
+
+  await editorTab.click()
+  await editor.fill('save while a diff is pending\n')
+  await historyTab.click()
+  holdDiff = true
+  const diffBeforeSave = page.waitForRequest(isDiffRequest)
+  const cancelledOnSave = page.waitForEvent('requestfailed', isDiffRequest)
+  await viewDiff.click()
+  await diffBeforeSave
+  await page.getByRole('tabpanel').focus()
+  await page.keyboard.press('Control+s')
+  await page.getByText('Saved', { exact: true }).waitFor()
+  await cancelledOnSave
+  holdDiff = false
+  await viewDiff.waitFor()
+  assert.equal(content, 'save while a diff is pending\n')
+  console.log('PASS saving invalidates the diff against the previous on-disk version')
+
+  await editorTab.click()
+  await page.getByRole('button', { name: 'Select a file', exact: true }).click()
+  await page.getByRole('button', { name: /sub\/AGENTS.md/ }).click()
+  await page.getByRole('textbox', { name: 'sub/AGENTS.md', exact: true }).fill('nested draft\n')
+  await page.getByRole('tab', { name: /Effective chain/ }).click()
+  await page.getByRole('tabpanel').getByRole('button', { name: 'Edit', exact: true }).click()
+  assert.equal(await page.getByRole('textbox', { name: 'sub/AGENTS.md', exact: true }).inputValue(), 'nested draft\n')
+  console.log('PASS editing the selected chain entry reopens its existing draft')
+
+  const outsideShortcutHandled = await page.evaluate(() => {
+    const hostButton = document.createElement('button')
+    document.body.append(hostButton)
+    hostButton.focus()
+    const event = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true })
+    hostButton.dispatchEvent(event)
+    hostButton.remove()
+    return event.defaultPrevented
+  })
+  assert.equal(outsideShortcutHandled, false, 'the editor must leave shortcuts on host controls alone')
+  console.log('PASS the save shortcut is scoped to the desk')
+
+  await page.evaluate(() => {
+    const fetch = window.fetch
+    window.followUpReads = []
+    window.fetch = (url, options) => {
+      if (options?.method === 'POST') {
+        return new Promise(resolve => {
+          window.finishWrite = () => resolve(Response.json({ ok: true, version: 'late-write' }))
+        })
+      }
+      window.followUpReads.push(new URL(url).pathname)
+      return fetch(url, options)
+    }
+  })
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))), false)
+  await saveButton.click()
+  const afterUnmount = await page.evaluate(async () => {
+    window.deskRoot.unmount()
+    const unloadAllowed = window.dispatchEvent(new Event('beforeunload', { cancelable: true }))
+    window.finishWrite()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    return { unloadAllowed, followUpReads: window.followUpReads }
+  })
+  assert.deepEqual(afterUnmount, { unloadAllowed: true, followUpReads: [] })
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS unmount removes the unload guard and retires write callbacks')
 
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
