@@ -75,7 +75,7 @@ const server = createServer(async (req, res) => {
       data = { path, backup, hunks: [] }; break
     case '/rollback':
       rollbackPayload = body
-      content = 'restored rules\n'; version = 'v2'; data = { ok: true, version }; break
+      content = 'restored rules\n'; version = 'v2'; data = { ok: true, content, version, bytes: Buffer.byteLength(content) }; break
     case '/generate': {
       if (body.path === globalPath) {
         const draft = `${globalContent}Keep guidance reusable.\n`
@@ -120,13 +120,21 @@ try {
   await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
   console.log('PASS tabs, preview, file filtering and modal cancellation preserve unsaved edits')
 
+  const fileReads = '**/api/agents-desk/file?*'
+  let readsAfterRollback = 0
+  await page.route(fileReads, route => {
+    readsAfterRollback += 1
+    return route.fulfill({ status: 503, json: { error: 'read unavailable' } })
+  })
   await page.getByRole('tab', { name: /history/i }).click()
   await page.getByRole('button', { name: 'Roll back', exact: true }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Roll back', exact: true }).click()
   await page.getByRole('tab', { name: 'Editor', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('textarea')?.value === 'restored rules\n')
   assert.equal(rollbackPayload.version, 'v1', 'rollback must send the editor version')
-  console.log('PASS browser rollback sends editor version')
+  assert.equal(readsAfterRollback, 0, 'the rollback response must supply the saved snapshot')
+  await page.unroute(fileReads)
+  console.log('PASS browser rollback sends the editor version and uses the committed snapshot')
 
   await page.getByRole('tab', { name: /history/i }).click()
   holdDiff = true
@@ -243,6 +251,70 @@ try {
     await page.setViewportSize({ width: 390, height: 844 })
     await page.screenshot({ path: join(screenshots, 'editor-dark-390.png'), fullPage: true })
   }
+
+  await page.goto(origin)
+  const editor = page.getByRole('textbox')
+  const saveButton = page.getByRole('button', { name: 'Save', exact: true })
+  const fileWrites = '**/api/agents-desk/file'
+  await editor.fill('draft to preserve\n')
+  for (const response of [
+    { status: 200, contentType: 'text/html', body: '<html>Temporary proxy response</html>' },
+    { status: 200, json: {} },
+  ]) {
+    await page.route(fileWrites, route => route.fulfill(response), { times: 1 })
+    await saveButton.click()
+    await page.getByRole('alert').getByText('Save failed: Invalid response from the host', { exact: true }).waitFor()
+    assert.equal(await editor.inputValue(), 'draft to preserve\n')
+    assert.equal(await saveButton.isEnabled(), true)
+    assert.equal(await page.getByText('Saved', { exact: true }).count(), 0)
+  }
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  assert.equal(content, 'draft to preserve\n')
+  console.log('PASS invalid save acknowledgements preserve the draft and allow retrying')
+
+  await editor.fill('success without a version\n')
+  await page.route(fileWrites, route => {
+    assert.equal(route.request().postDataJSON().version, version)
+    content = 'external change after the save\n'
+    version = 'external-version'
+    return route.fulfill({ json: { ok: true, bytes: Buffer.byteLength('success without a version\n') } })
+  }, { times: 1 })
+  await saveButton.click()
+  await page.getByText('Reload the file to obtain its current version before writing again.', { exact: true }).waitFor()
+  assert.equal(await editor.inputValue(), 'success without a version\n')
+  await editor.fill('another draft\n')
+  assert.equal(await saveButton.isEnabled(), false)
+  const priorSaveCalls = saveCalls
+  await page.keyboard.press('Control+s')
+  await page.getByRole('button', { name: 'Reload', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard and continue', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('textarea')?.value === 'external change after the save\n')
+  assert.equal(priorSaveCalls, saveCalls)
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS a save acknowledgement without a version cannot authorize an overwrite of newer content')
+
+  await editor.fill('saved without a returned version\n')
+  await page.route(fileWrites, route => {
+    assert.equal(route.request().postDataJSON().version, version)
+    content = route.request().postDataJSON().content
+    version = 'recovered-version'
+    return route.fulfill({ json: { ok: true, version: null, bytes: Buffer.byteLength(content) } })
+  }, { times: 1 })
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  await editor.fill('saved with the recovered version\n')
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  assert.equal(content, 'saved with the recovered version\n')
+  console.log('PASS the editor recovers a missing version when the saved content still matches')
+
+  await page.route(fileReads, route => route.fulfill({ json: {} }), { times: 1 })
+  await page.getByRole('button', { name: 'Reload', exact: true }).click()
+  await page.getByRole('alert').getByText('Invalid response from the host', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('textarea')?.value === 'saved with the recovered version\n')
+  console.log('PASS malformed file reads report an error and can be retried')
 
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
