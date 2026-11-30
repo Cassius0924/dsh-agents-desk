@@ -498,9 +498,24 @@ try {
   assert.equal(await editor.inputValue(), 'other rules\n')
   console.log('PASS malformed model responses cannot produce an empty replacement')
 
+  const largeDiff = diffHunks(Array.from({ length: 6000 }, (_, index) => `old rule ${index}\n`).join(''), 'current rule\n')
+  await page.route('**/api/agents-desk/history/diff?*', route => route.fulfill({ json: { hunks: largeDiff } }), { times: 1 })
+  await historyTab.click()
+  await viewDiff.click()
+  const diffRows = page.locator('.diff-line')
+  await diffRows.first().waitFor()
+  assert.equal(await diffRows.count(), 500)
+  assert.match(await diffRows.first().innerText(), /old rule 0$/)
+  await page.getByRole('button', { name: 'Next diff lines', exact: true }).click()
+  assert.equal(await diffRows.count(), 500)
+  assert.match(await diffRows.first().innerText(), /old rule 500$/)
+  await page.getByRole('button', { name: 'Previous diff lines', exact: true }).click()
+  assert.match(await diffRows.first().innerText(), /old rule 0$/)
+  console.log('PASS large diffs stay navigable with a bounded number of rendered rows')
+
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
-  console.log('DOM:', await page.locator('body').innerText().catch(() => '(page unavailable)'))
+  console.log('DOM:', await page.locator('body').innerText().then(value => value.slice(0, 2000)).catch(() => '(page unavailable)'))
   console.log('PAGE ERRORS:', pageErrors)
   throw error
 } finally {
