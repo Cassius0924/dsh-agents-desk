@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { lstat as lstatNode, mkdir, mkdtemp, readFile, realpath, stat as statNode, symlink, writeFile } from 'node:fs/promises'
+import fsPromises, { lstat as lstatNode, mkdir, mkdtemp, readFile, readdir, realpath, stat as statNode, symlink, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { registerRoutes } from '../lib/index.js'
@@ -520,6 +521,69 @@ test('a failed backup keeps the save and reports backupError', async () => {
   assert.equal(saved.json.backup, null)
   assert.match(saved.json.backupError, /备份/)
   assert.equal(await readFile(target, 'utf8'), 'written anyway\n')
+})
+
+test('a failed backup write cannot publish a partial history entry', async t => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const path = join(cwd, 'AGENTS.md')
+  const query = { cwd, path }
+  const loaded = await host.call('GET', `${BASE}/file`, { query })
+  const write = writeFile
+  const mocked = t.mock.method(fsPromises, 'writeFile', async (destination, content, options) => {
+    if (destination === path) return write(destination, content, options)
+    await write(destination, 'partly written', options)
+    throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+  })
+  syncBuiltinESMExports()
+  try {
+    const saved = await host.call('POST', `${BASE}/file`, {
+      body: { ...query, content: 'committed rules\n', version: loaded.json.version },
+    })
+    assert.equal(saved.status, 200)
+    assert.ok(saved.json.backupError)
+    assert.equal(await readFile(path, 'utf8'), 'committed rules\n')
+    const history = await host.call('GET', `${BASE}/history`, { query })
+    assert.deepEqual(history.json.backups, [])
+    assert.deepEqual((await readdir(cwd)).sort(), ['.git', 'AGENTS.md'])
+  } finally {
+    mocked.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('backups publish atomically on filesystems without hard links', async t => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const path = join(cwd, 'AGENTS.md')
+  const loaded = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  const mocked = t.mock.method(fsPromises, 'link', async () => {
+    throw Object.assign(new Error('hard links not supported'), { code: 'ENOTSUP' })
+  })
+  syncBuiltinESMExports()
+  try {
+    const saved = await host.call('POST', `${BASE}/file`, {
+      body: { cwd, path, content: 'updated rules\n', version: loaded.json.version },
+    })
+    assert.equal(mocked.mock.callCount(), 1)
+    assert.equal(saved.status, 200)
+    assert.equal(await readFile(saved.json.backup, 'utf8'), 'project rules\n')
+    assert.deepEqual((await readdir(cwd)).sort(), ['.git', 'AGENTS.md', basename(saved.json.backup)])
+  } finally {
+    mocked.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
+
+test('JSON escaping does not lower the instruction content limit', async () => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const path = join(cwd, 'CLAUDE.md')
+  const content = '\\'.repeat(1_048_576)
+  const response = await host.call('POST', `${BASE}/file`, { body: { cwd, path, content, create: true } })
+  assert.equal(response.status, 200)
+  assert.equal(response.json.bytes, Buffer.byteLength(content))
+  assert.equal(await readFile(path, 'utf8'), content)
 })
 
 test('request failures carry stable codes and statuses', async () => {
