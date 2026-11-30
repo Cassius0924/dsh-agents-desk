@@ -406,6 +406,69 @@ try {
   assert.deepEqual(pageErrors, [])
   console.log('PASS unmount removes the unload guard and retires write callbacks')
 
+  const otherRoot = '/fixture/other-project'
+  const otherPath = `${otherRoot}/AGENTS.md`
+  const fixtureWorkspace = { id: 'w', path: root, title: 'Fixture' }
+  const otherWorkspace = { id: 'other', path: otherRoot, title: 'Other workspace' }
+  let registeredWorkspaces = [fixtureWorkspace]
+  let modelReady = false
+  const scopeReads = []
+  await page.route('**/api/agents-desk/workspaces', route => route.fulfill({ json: {
+    workspaces: registeredWorkspaces, defaultCwd: registeredWorkspaces[0]?.path ?? '', homes: { home: otherRoot },
+  } }))
+  await page.route('**/api/agents-desk/health', route => route.fulfill({ json: {
+    capabilities: { fs: true, llm: modelReady, agentDefaultModel: true },
+  } }))
+  await page.route('**/api/agents-desk/scopes?*', route => {
+    const cwd = new URL(route.request().url()).searchParams.get('cwd')
+    scopeReads.push(cwd)
+    return route.fulfill({ json: { scopes: [scope(`${cwd}/AGENTS.md`, 'AGENTS.md')] } })
+  })
+  await page.route(fileReads, route => new URL(route.request().url()).searchParams.get('path') === otherPath
+    ? route.fulfill({ json: { path: otherPath, exists: true, content: 'other rules\n', version: 'other-v1' } })
+    : route.continue())
+  await page.goto(origin)
+  await editor.waitFor()
+  const refreshWorkspace = page.getByRole('button', { name: 'Refresh', exact: true })
+  await page.getByText(/No usable model service detected/).waitFor()
+  modelReady = true
+  const scopesAfterRefresh = page.waitForResponse(response => new URL(response.url()).pathname === '/api/agents-desk/scopes')
+  await refreshWorkspace.click()
+  await scopesAfterRefresh
+  await page.getByText(/No usable model service detected/).waitFor({ state: 'hidden' })
+  assert.equal(await page.getByRole('button', { name: 'Draft with model', exact: true }).isEnabled(), true)
+  console.log('PASS refreshing the panel picks up newly available model services')
+
+  scopeReads.length = 0
+  registeredWorkspaces = [otherWorkspace]
+  await refreshWorkspace.click()
+  await page.waitForFunction(() => document.querySelector('textarea')?.value === 'other rules\n')
+  assert.deepEqual(scopeReads, [otherRoot])
+  console.log('PASS workspace refresh follows the registry when the editor is clean')
+
+  await editor.fill('keep my draft after workspace removal\n')
+  registeredWorkspaces = [fixtureWorkspace]
+  await refreshWorkspace.click()
+  await page.getByText('The current workspace is no longer registered with the host.', { exact: true }).waitFor()
+  assert.equal(await editor.inputValue(), 'keep my draft after workspace removal\n')
+  await page.getByRole('button', { name: 'Workspace', exact: true }).click()
+  await page.getByRole('button', { name: /Fixture \/fixture\/project/ }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard and continue', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('textarea')?.value === 'save while a diff is pending\n')
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS workspace refresh preserves a dirty editor until the workspace switch is confirmed')
+
+  await editor.fill('keep my draft when all workspaces are removed\n')
+  registeredWorkspaces = []
+  await refreshWorkspace.click()
+  await page.getByRole('button', { name: 'Switch workspace', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel', exact: true }).click()
+  assert.equal(await editor.inputValue(), 'keep my draft when all workspaces are removed\n')
+  await page.getByRole('button', { name: 'Switch workspace', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard and continue', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('textarea')?.value === 'other rules\n')
+  console.log('PASS the home fallback stays reachable after removing the last workspace')
+
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
   console.log('DOM:', await page.locator('body').innerText().catch(() => '(page unavailable)'))

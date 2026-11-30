@@ -225,6 +225,20 @@ test('cwd validation rejects missing, relative, non-directory, and unregistered 
   assert.equal(homeResponse.json.cwd, home)
 })
 
+test('a failing workspace registry does not report an empty list or authorize a cwd', async () => {
+  const { cwd, homes } = await fixture()
+  const workspaceRegistry = { list() { throw new Error('registry unavailable') } }
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry }, homes })
+
+  const workspaces = await host.call('GET', `${BASE}/workspaces`)
+  assert.equal(workspaces.status, 500)
+  assert.equal(workspaces.json.code, 'internal/error')
+
+  const file = await host.call('GET', `${BASE}/file`, { query: { cwd, path: join(cwd, 'AGENTS.md') } })
+  assert.equal(file.status, 500)
+  assert.equal(file.json.code, 'internal/error')
+})
+
 test('writes reject symlinked instruction paths', async () => {
   const { root, cwd, homes } = await fixture()
   await writeFile(join(root, 'secret.txt'), 'outside content\n')
