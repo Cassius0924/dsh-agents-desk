@@ -135,13 +135,13 @@ function createHost({ services = {}, homes } = {}) {
   return {
     routes,
     disposers,
-    async call(method, routePath, { query = {}, body, rawBody } = {}) {
+    async call(method, routePath, { query = {}, body, rawBody, signal } = {}) {
       const registered = routes.get(routePath)
       assert.ok(registered, `route ${routePath} is not registered`)
       assert.ok(registered.methods.includes(method), `${routePath} does not accept ${method}`)
       const url = new URL(`http://127.0.0.1${routePath}`)
       for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value)
-      const init = { method }
+      const init = { method, signal }
       if (body !== undefined) {
         init.body = JSON.stringify(body)
         init.headers = { 'content-type': 'application/json' }
@@ -441,6 +441,63 @@ test('request failures carry stable codes and statuses', async () => {
   }
 })
 
+test('the editor rejects a directory at a candidate path', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'CLAUDE.md')
+  await mkdir(path)
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+
+  const response = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  assert.equal(response.status, 400)
+  assert.equal(response.json.code, 'path/not-file')
+})
+
+test('the editor reports a failed stat instead of offering to create the file', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const fs = fakeFs()
+  const host = createHost({ services: {
+    fs: { ...fs, async stat(target) {
+      if (target.targetKey === path) throw Object.assign(new Error('permission denied'), { code: 'FS_PERMISSION_DENIED' })
+      return fs.stat(target)
+    } },
+    workspaceRegistry: registry([cwd]),
+  }, homes })
+
+  const response = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  assert.equal(response.status, 403)
+  assert.equal(response.json.code, 'fs/denied')
+})
+
+test('the editor rejects a file that grows beyond the cap after stat', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const fs = fakeFs({ async readText() { return '界'.repeat(350_000) } })
+  const host = createHost({ services: { fs, workspaceRegistry: registry([cwd]) }, homes })
+
+  const response = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  assert.equal(response.status, 413)
+  assert.equal(response.json.code, 'content/too-large')
+})
+
+test('history diff uses the editor read rules and compares absent files against empty text', async () => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const path = join(cwd, 'CLAUDE.md')
+  const backup = `${path}.bak-20260101-000000`
+  await writeFile(backup, 'previous rules\n')
+  const compare = () => host.call('GET', `${BASE}/history/diff`, { query: { cwd, path, backup } })
+
+  const absent = await compare()
+  assert.equal(absent.status, 200)
+  assert.equal(absent.json.hunks[0].newText.join('\n'), '')
+
+  await writeFile(path, 'x'.repeat(1_048_577))
+  const oversized = await compare()
+  assert.equal(oversized.status, 413)
+  assert.equal(oversized.json.code, 'content/too-large')
+})
+
 test('POST /generate validates selection, streams with the request signal, and maps model failures', async () => {
   const { cwd, homes } = await fixture()
   await writeFile(join(cwd, 'package.json'), JSON.stringify({ name: 'demo', scripts: { test: 'node --test' } }))
@@ -494,6 +551,42 @@ test('POST /generate validates selection, streams with the request signal, and m
   const failed = await failing.call('POST', `${BASE}/generate`, { body: { cwd, path: target } })
   assert.equal(failed.status, 502)
   assert.equal(failed.json.code, 'llm/failed')
+})
+
+test('POST /generate rejects partial drafts when the model aborts or reaches its output limit', async () => {
+  const { cwd, homes } = await fixture()
+  const body = { cwd, path: join(homes.dsh, 'AGENTS.md') }
+  for (const reason of [{ kind: 'aborted', failure: { message: 'generation stopped' } }, { kind: 'max-tokens' }]) {
+    const llm = fakeLlm([
+      { type: 'text-delta', text: '# Partial rules\n' },
+      { type: 'finish', reason },
+    ])
+    const host = createHost({ services: {
+      fs: fakeFs(), workspaceRegistry: registry([cwd]), llm,
+      agentDefaultModel: selector({ provider: 'fixture', model: 'fixture' }),
+    }, homes })
+    const response = await host.call('POST', `${BASE}/generate`, { body })
+    assert.equal(response.status, 502, reason.kind)
+    assert.equal(response.json.code, 'llm/failed')
+  }
+})
+
+test('POST /generate rejects partial drafts when cancellation ends the stream without a finish chunk', async () => {
+  const { cwd, homes } = await fixture()
+  const controller = new AbortController()
+  const host = createHost({ services: {
+    fs: fakeFs(), workspaceRegistry: registry([cwd]),
+    agentDefaultModel: selector({ provider: 'fixture', model: 'fixture' }),
+    llm: { async *stream() {
+      yield { type: 'text-delta', text: '# Partial rules\n' }
+      controller.abort()
+    } },
+  }, homes })
+  const response = await host.call('POST', `${BASE}/generate`, {
+    body: { cwd, path: join(homes.dsh, 'AGENTS.md') }, signal: controller.signal,
+  })
+  assert.equal(response.status, 502)
+  assert.equal(response.json.code, 'llm/failed')
 })
 
 test('POST /generate omits reasoningEffort when the default selection has none', async () => {
