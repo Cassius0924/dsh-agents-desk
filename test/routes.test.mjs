@@ -239,6 +239,17 @@ test('a failing workspace registry does not report an empty list or authorize a 
   assert.equal(file.json.code, 'internal/error')
 })
 
+test('with no workspace registry, only the configured fallback roots are usable', async () => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs() }, homes })
+
+  const unregistered = await host.call('GET', `${BASE}/scopes`, { query: { cwd } })
+  assert.equal(unregistered.status, 400)
+  assert.equal(unregistered.json.code, 'request/invalid-cwd')
+  const fallback = await host.call('GET', `${BASE}/scopes`, { query: { cwd: homes.home } })
+  assert.equal(fallback.status, 200)
+})
+
 test('writes reject symlinked instruction paths', async () => {
   const { root, cwd, homes } = await fixture()
   await writeFile(join(root, 'secret.txt'), 'outside content\n')
@@ -263,6 +274,93 @@ test('writes reject targets whose real host path escapes the whitelist', async (
   })
   assert.equal(response.status, 403)
   assert.equal(response.json.code, 'path/symlink')
+})
+
+test('cwd validation checks the resolved directory against registered roots', async () => {
+  const { root, cwd, homes } = await fixture()
+  const elsewhere = join(root, 'elsewhere')
+  const workspaceAlias = join(root, 'workspace-alias')
+  await mkdir(elsewhere)
+  await symlink(elsewhere, join(cwd, 'linked-folder'), 'dir')
+  await symlink(cwd, workspaceAlias, 'dir')
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd, workspaceAlias]) }, homes })
+
+  const rejected = await host.call('GET', `${BASE}/scopes`, { query: { cwd: join(cwd, 'linked-folder') } })
+  assert.equal(rejected.status, 400)
+  assert.equal(rejected.json.code, 'request/invalid-cwd')
+
+  const aliasHost = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([workspaceAlias]) }, homes })
+  const path = join(workspaceAlias, 'AGENTS.md')
+  const body = { cwd: workspaceAlias, path }
+  const opened = await aliasHost.call('GET', `${BASE}/file`, { query: body })
+  assert.equal(opened.status, 200)
+  assert.equal(opened.json.content, 'project rules\n')
+  const saved = await aliasHost.call('POST', `${BASE}/file`, {
+    body: { ...body, content: 'saved using workspace alias\n', version: opened.json.version },
+  })
+  assert.equal(saved.status, 200)
+  const history = await aliasHost.call('GET', `${BASE}/history`, { query: body })
+  assert.equal(history.status, 200)
+  assert.equal(history.json.backups[0].backup, saved.json.backup)
+  assert.ok(saved.json.backup.startsWith(`${path}.bak-`))
+})
+
+test('a failed symlink check prevents a write', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const fs = fakeFs({
+    async lstat() { throw Object.assign(new Error('permission denied'), { code: 'FS_PERMISSION_DENIED' }) },
+  })
+  const host = createHost({ services: { fs, workspaceRegistry: registry([cwd]) }, homes })
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  const saved = await host.call('POST', `${BASE}/file`, {
+    body: { cwd, path, content: 'replacement rules\n', version: opened.json.version },
+  })
+  assert.equal(saved.status, 403)
+  assert.equal(saved.json.code, 'fs/denied')
+  assert.equal(await readFile(path, 'utf8'), 'project rules\n')
+})
+
+test('the editor and model reject instruction files resolved outside the allowed roots', async () => {
+  const { root, cwd, homes } = await fixture()
+  const linked = join(cwd, 'CLAUDE.md')
+  const outside = join(root, 'AGENTS.md')
+  await writeFile(outside, 'ordinary fixture rules\n')
+  await symlink(outside, linked)
+  const llm = fakeLlm([{ type: 'text-delta', text: 'draft' }])
+  const host = createHost({ services: {
+    fs: fakeFs(), workspaceRegistry: registry([cwd]), llm,
+    agentDefaultModel: selector({ provider: 'fixture', model: 'fixture' }),
+  }, homes })
+
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path: linked } })
+  assert.equal(opened.status, 403)
+  assert.equal(opened.json.code, 'path/symlink')
+  const generated = await host.call('POST', `${BASE}/generate`, { body: { cwd, path: linked } })
+  assert.equal(generated.status, 403)
+  assert.equal(generated.json.code, 'path/symlink')
+  assert.equal(llm.calls.length, 0)
+})
+
+test('history refuses a backup directory resolved outside the workspace', async () => {
+  const { root, cwd, homes } = await fixture()
+  const elsewhere = join(root, 'elsewhere')
+  const linked = join(cwd, 'linked-folder')
+  await mkdir(elsewhere)
+  await symlink(elsewhere, linked, 'dir')
+  const path = join(linked, 'AGENTS.md')
+  const backup = `${path}.bak-20260101-000000`
+  await writeFile(backup, 'ordinary fixture rules\n')
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+
+  for (const route of ['history', 'history/diff']) {
+    const response = await host.call('GET', `${BASE}/${route}`, { query: { cwd, path, backup } })
+    assert.equal(response.status, 403, route)
+    assert.equal(response.json.code, 'path/symlink')
+  }
+  const rollback = await host.call('POST', `${BASE}/rollback`, { body: { cwd, path, backup } })
+  assert.equal(rollback.status, 403)
+  assert.equal(rollback.json.code, 'path/symlink')
 })
 
 test('history endpoints require cwd and stay inside the instruction whitelist', async () => {
@@ -363,6 +461,23 @@ test('rollback requires the editor version and preserves external changes', asyn
   assert.equal(await readFile(path, 'utf8'), 'externally edited rules\n')
   const history = await host.call('GET', `${BASE}/history`, { query: { cwd, path } })
   assert.equal(history.json.backups.length, 1)
+})
+
+test('history rejects non-text backups without overwriting the active file', async () => {
+  const { cwd, homes } = await fixture()
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const path = join(cwd, 'AGENTS.md')
+  const backup = `${path}.bak-20260101-000000`
+  await writeFile(backup, Buffer.from([0xc3, 0x28]))
+  const loaded = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+
+  const diff = await host.call('GET', `${BASE}/history/diff`, { query: { cwd, path, backup } })
+  assert.equal(diff.status, 400)
+  assert.equal(diff.json.code, 'backup/not-text')
+  const result = await host.call('POST', `${BASE}/rollback`, { body: { cwd, path, backup, version: loaded.json.version } })
+  assert.equal(result.status, 400)
+  assert.equal(result.json.code, 'backup/not-text')
+  assert.equal(await readFile(path, 'utf8'), 'project rules\n')
 })
 
 test('history sources are isolated by full backup path across directories', async () => {
