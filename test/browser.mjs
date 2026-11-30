@@ -469,6 +469,35 @@ try {
   await page.waitForFunction(() => document.querySelector('textarea')?.value === 'other rules\n')
   console.log('PASS the home fallback stays reachable after removing the last workspace')
 
+  registeredWorkspaces = [otherWorkspace, fixtureWorkspace]
+  await refreshWorkspace.click()
+  await page.getByRole('button', { name: 'Workspace', exact: true }).click()
+  const fixtureOption = page.getByRole('button', { name: /Fixture \/fixture\/project/ })
+  await fixtureOption.waitFor()
+  await editor.fill('draft during registry refresh\n')
+  const registryRefresh = Promise.withResolvers()
+  await page.route('**/api/agents-desk/workspaces', async route => route.fulfill({ json: await registryRefresh.promise }), { times: 1 })
+  await refreshWorkspace.click()
+  await fixtureOption.click()
+  const confirmation = page.getByRole('alertdialog')
+  await confirmation.waitFor()
+  const updatedRegistry = page.waitForResponse(response => new URL(response.url()).pathname === '/api/agents-desk/scopes')
+  registeredWorkspaces = [otherWorkspace]
+  registryRefresh.resolve({ workspaces: registeredWorkspaces, defaultCwd: otherRoot })
+  await updatedRegistry
+  await confirmation.getByRole('button', { name: 'Discard and continue', exact: true }).click()
+  await page.getByText('That workspace is no longer available.', { exact: true }).waitFor()
+  assert.equal(await editor.inputValue(), 'draft during registry refresh\n')
+  console.log('PASS confirming a workspace removed during refresh preserves the draft')
+
+  await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
+  await page.route('**/api/agents-desk/generate', route => route.fulfill({ json: {} }), { times: 1 })
+  await page.getByRole('button', { name: 'Draft with model', exact: true }).click()
+  await page.getByRole('alert').getByText('Generation failed: Invalid response from the host', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Apply draft', exact: true }).count(), 0)
+  assert.equal(await editor.inputValue(), 'other rules\n')
+  console.log('PASS malformed model responses cannot produce an empty replacement')
+
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
   console.log('DOM:', await page.locator('body').innerText().catch(() => '(page unavailable)'))
