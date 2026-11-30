@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { buildChain, discoverScopes, findProjectRoot, resolveHomes, SOURCE_CAP } from '../lib/scopes.js'
@@ -139,6 +139,36 @@ test('source cap skips a file entirely and read failures are reported', async ()
   assert.ok(chain.budget.used <= chain.budget.limit)
 })
 
+test('chain status and metadata follow the file observed after directory discovery', async () => {
+  const { cwd, homes } = await fixture({
+    'AGENTS.md': 'x'.repeat(SOURCE_CAP + 1), 'CLAUDE.md': 'about to be removed\n',
+  })
+  const target = join(cwd, 'AGENTS.md')
+  const content = 'new project rules\n'
+  const fs = fakeFs()
+  const listDir = fs.listDir
+  fs.listDir = async dir => {
+    const entries = await listDir(dir)
+    if (dir.targetKey === cwd) {
+      await writeFile(target, content)
+      await unlink(join(cwd, 'CLAUDE.md'))
+    }
+    return entries
+  }
+
+  const chain = await buildChain(fs, { cwd, homes })
+  const loaded = chain.rows.find(row => row.path === target)
+  assert.equal(loaded.status, 'loaded')
+  assert.equal(loaded.included, Buffer.byteLength(content))
+  assert.equal(loaded.bytes, loaded.included)
+  assert.equal(loaded.version, (await fs.stat(await fs.resolve(target))).version)
+  const removed = chain.rows.find(row => row.path === join(cwd, 'CLAUDE.md'))
+  assert.equal(removed.status, 'absent')
+  assert.equal(removed.exists, false)
+  assert.equal(removed.bytes, 0)
+  assert.equal(removed.version, null)
+})
+
 test('discovery lists each directory once and finds nested candidates', async () => {
   const { cwd, homes } = await fixture({ 'AGENTS.md': 'project\n', 'sub/AGENTS.md': 'sub\n' })
   const fs = fakeFs()
@@ -146,6 +176,25 @@ test('discovery lists each directory once and finds nested candidates', async ()
   assert.ok(scopes.some(scope => scope.kind === 'subdir' && scope.display === 'sub/AGENTS.md'))
   // one listing for the project root, one for sub/; candidate count never drives listings
   assert.ok(fs.calls.listDir <= 4, `expected one listing per directory, got ${fs.calls.listDir}`)
+})
+
+test('a failed directory listing does not hide readable baseline files', async () => {
+  const { cwd, homes } = await fixture({ 'AGENTS.md': 'project rules\n', 'CLAUDE.local.md': 'local rules\n' })
+  const fs = fakeFs()
+  const listDir = fs.listDir
+  fs.listDir = async dir => {
+    if (dir.targetKey === cwd) throw new Error('directory listing unavailable')
+    return listDir(dir)
+  }
+
+  const chain = await buildChain(fs, { cwd, homes })
+  assert.deepEqual(GROUPS(chain).loaded, ['$DSH_HOME/AGENTS.md', 'AGENTS.md', 'CLAUDE.local.md'])
+})
+
+test('directories beginning with two dots still use project-relative display paths', async () => {
+  const { cwd, homes } = await fixture({ '..rules/AGENTS.md': 'nested rules\n' })
+  const chain = await buildChain(fakeFs(), { cwd: join(cwd, '..rules'), homes })
+  assert.equal(chain.rows.find(row => row.path === join(cwd, '..rules', 'AGENTS.md')).display, '..rules/AGENTS.md')
 })
 
 test('global display paths follow the host default/override labels', async () => {
