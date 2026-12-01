@@ -445,6 +445,21 @@ test('save writes a timestamped backup and history exposes its source', async ()
   assert.deepEqual(history.json.backups.map(row => row.source).sort(), ['rollback', 'save'])
 })
 
+test('saving a private instruction file publishes an owner-only backup', { skip: process.platform === 'win32' }, async t => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  await fsPromises.chmod(path, 0o600)
+  const oldMask = process.umask(0o022)
+  t.after(() => process.umask(oldMask))
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  const saved = await host.call('POST', `${BASE}/file`, {
+    body: { cwd, path, content: 'updated rules\n', version: opened.json.version },
+  })
+  assert.equal(saved.status, 200)
+  assert.equal((await statNode(saved.json.backup)).mode & 0o077, 0)
+})
+
 test('rollback requires the editor version and preserves external changes', async () => {
   const { cwd, homes } = await fixture()
   const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
