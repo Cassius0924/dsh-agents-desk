@@ -737,6 +737,49 @@ test('the editor rejects a file that grows beyond the cap after stat', async () 
   assert.equal(response.json.code, 'content/too-large')
 })
 
+test('the editor pairs file content with its version after a concurrent replacement', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const replacement = 'external replacement rules\n'
+  const baseFs = fakeFs()
+  let changeOnRead = true
+  const fs = { ...baseFs, async readText(target) {
+    if (target.targetKey === path && changeOnRead) {
+      changeOnRead = false
+      await writeFile(path, replacement)
+    }
+    return baseFs.readText(target)
+  } }
+  const host = createHost({ services: { fs, workspaceRegistry: registry([cwd]) }, homes })
+  const query = { cwd, path }
+  const opened = await host.call('GET', `${BASE}/file`, { query })
+  assert.equal(opened.status, 200)
+  assert.equal(opened.json.content, replacement)
+  const saved = await host.call('POST', `${BASE}/file`, {
+    body: { ...query, version: opened.json.version, content: 'edited rules\n' },
+  })
+  assert.equal(saved.status, 200)
+  assert.equal(await readFile(saved.json.backup, 'utf8'), replacement)
+})
+
+test('the editor reports a conflict when a stable file snapshot cannot be read', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const baseFs = fakeFs()
+  let reads = 0
+  const fs = { ...baseFs, async readText(target) {
+    reads += 1
+    const content = await baseFs.readText(target)
+    await writeFile(path, content + 'new line\n')
+    return content
+  } }
+  const host = createHost({ services: { fs, workspaceRegistry: registry([cwd]) }, homes })
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  assert.equal(opened.status, 409)
+  assert.equal(opened.json.code, 'version/stale')
+  assert.equal(reads, 2)
+})
+
 test('history diff uses the editor read rules and compares absent files against empty text', async () => {
   const { cwd, homes } = await fixture()
   const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
