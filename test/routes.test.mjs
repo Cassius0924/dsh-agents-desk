@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import fsPromises, { lstat as lstatNode, mkdir, mkdtemp, readFile, readdir, realpath, stat as statNode, symlink, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -735,6 +736,7 @@ test('POST /generate validates selection, streams with the request signal, and m
   assert.equal(llm.calls[0].model, 'demo-chat')
   assert.equal(llm.calls[0].reasoningEffort, 'high')
   assert.ok(llm.calls[0].signal instanceof AbortSignal)
+  assert.equal(getEventListeners(llm.calls[0].signal, 'abort').length, 0)
 
   const failing = createHost({
     services: {
@@ -783,6 +785,48 @@ test('POST /generate rejects partial drafts when cancellation ends the stream wi
   })
   assert.equal(response.status, 502)
   assert.equal(response.json.code, 'llm/failed')
+})
+
+test('POST /generate stops waiting for a stalled model stream on abort or timeout', async t => {
+  const { cwd, homes } = await fixture()
+  const body = { cwd, path: join(homes.dsh, 'AGENTS.md') }
+  for (const cause of ['request abort', 'generation timeout']) {
+    await t.test(cause, { timeout: 1000 }, async subtest => {
+      const controller = new AbortController()
+      const stalled = Promise.withResolvers()
+      const release = Promise.withResolvers()
+      const closed = Promise.withResolvers()
+      subtest.after(() => release.resolve())
+      subtest.mock.timers.enable({ apis: ['setTimeout'] })
+      let streamSignal
+      const host = createHost({ services: {
+        fs: fakeFs(), workspaceRegistry: registry([cwd]),
+        agentDefaultModel: selector({ provider: 'fixture', model: 'fixture' }),
+        llm: { async *stream({ signal }) {
+          streamSignal = signal
+          try {
+            yield { type: 'text-delta', text: '# Partial rules\n' }
+            stalled.resolve()
+            await release.promise
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          } finally {
+            closed.resolve()
+          }
+        } },
+      }, homes })
+      const result = host.call('POST', `${BASE}/generate`, { body, signal: controller.signal })
+      await stalled.promise
+      if (cause === 'request abort') controller.abort()
+      else subtest.mock.timers.tick(120_000)
+      const response = await result
+      assert.equal(response.status, 502)
+      assert.equal(response.json.code, 'llm/failed')
+      assert.equal(streamSignal.aborted, true)
+      assert.equal(getEventListeners(streamSignal, 'abort').length, 0)
+      release.resolve()
+      await closed.promise
+    })
+  }
 })
 
 test('POST /generate omits reasoningEffort when the default selection has none', async () => {
