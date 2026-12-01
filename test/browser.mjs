@@ -44,7 +44,7 @@ const server = createServer(async (req, res) => {
   if (url.pathname === '/') {
     const language = url.searchParams.get('lang') === 'zh' ? 'zh' : 'en'
     res.setHeader('content-type', 'text/html')
-    res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{--dsw-alias-label-primary:#202020;--dsw-alias-label-secondary:#555;--dsw-alias-label-tertiary:#666;--dsw-alias-bg-base:#fff;}body{margin:0;background:var(--dsw-alias-bg-base,#fff)}.gY7AlW_options{background:var(--dsw-alias-bg-layer-2,#f3f4f6);box-sizing:border-box;width:100%;max-width:1000px;margin-inline:auto;padding:24px}</style></head><body><div class="gY7AlW_options"><div id="root"></div></div><script src="/react.js"></script><script src="/react-dom.js"></script><script>window.__ModuleLoader__={load({factory}){window.plugin=factory(()=>React)}};</script><script src="/client.js"></script><script>let Section;plugin.apply({effect:fn=>fn(),locale:{register(){},bind:()=>key=>plugin.DICTS.${language}[key]||key},slots:{inject:(_s,fn)=>fn(),register:(_s,C)=>Section=C}});window.deskRoot=ReactDOM.createRoot(document.getElementById('root'));window.deskRoot.render(React.createElement(Section));</script></body></html>`)
+    res.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>:root{--dsw-alias-label-primary:#202020;--dsw-alias-label-secondary:#555;--dsw-alias-label-tertiary:#666;--dsw-alias-bg-base:#fff;}body{margin:0;background:var(--dsw-alias-bg-base,#fff)}.gY7AlW_options{background:var(--dsw-alias-bg-layer-2,#f3f4f6);box-sizing:border-box;width:100%;max-width:1000px;margin-inline:auto;padding:24px}</style></head><body><div class="gY7AlW_options"><div id="root"></div></div><script src="/react.js"></script><script src="/react-dom.js"></script><script>window.__ModuleLoader__={load({factory}){window.plugin=factory(()=>React)}};</script><script src="/client.js"></script><script>let Section;plugin.apply({effect:fn=>fn(),locale:{register(){},bind:()=>key=>plugin.DICTS.${language}[key]||key},slots:{inject:(_s,fn)=>fn(),register:(_s,C)=>Section=C}});window.mountDesk=()=>{window.deskRoot=ReactDOM.createRoot(document.getElementById('root'));window.deskRoot.render(React.createElement(Section))};window.mountDesk();</script></body></html>`)
     return
   }
   res.setHeader('content-type', 'application/json')
@@ -382,6 +382,7 @@ try {
 
   await page.evaluate(() => {
     const fetch = window.fetch
+    window.restoreFetch = () => { window.fetch = fetch }
     window.followUpReads = []
     window.fetch = (url, options) => {
       if (options?.method === 'POST') {
@@ -405,6 +406,25 @@ try {
   assert.deepEqual(afterUnmount, { unloadAllowed: true, followUpReads: [] })
   assert.deepEqual(pageErrors, [])
   console.log('PASS unmount removes the unload guard and retires write callbacks')
+
+  await page.evaluate(() => {
+    window.restoreFetch()
+    window.mountDesk()
+  })
+  const nestedEditor = page.getByRole('textbox', { name: 'sub/AGENTS.md', exact: true })
+  await nestedEditor.waitFor()
+  assert.equal(await nestedEditor.inputValue(), 'nested draft\n')
+  assert.equal(await saveButton.isEnabled(), true)
+  await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
+  await page.evaluate(() => {
+    window.deskRoot.unmount()
+    window.mountDesk()
+  })
+  await page.getByRole('textbox', { name: 'AGENTS.md', exact: true }).waitFor()
+  assert.equal(await editor.inputValue(), content)
+  assert.equal(await saveButton.isEnabled(), false)
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS reopening the host settings section restores an unsaved draft until it is discarded')
 
   const otherRoot = '/fixture/other-project'
   const otherPath = `${otherRoot}/AGENTS.md`
