@@ -481,11 +481,13 @@ try {
   await fixtureOption.click()
   const confirmation = page.getByRole('alertdialog')
   await confirmation.waitFor()
+  const confirmSwitch = confirmation.getByRole('button', { name: 'Discard and continue', exact: true })
+  assert.equal(await confirmSwitch.isEnabled(), false, 'wait for the registry before discarding the draft')
   const updatedRegistry = page.waitForResponse(response => new URL(response.url()).pathname === '/api/agents-desk/scopes')
   registeredWorkspaces = [otherWorkspace]
   registryRefresh.resolve({ workspaces: registeredWorkspaces, defaultCwd: otherRoot })
   await updatedRegistry
-  await confirmation.getByRole('button', { name: 'Discard and continue', exact: true }).click()
+  await confirmSwitch.click()
   await page.getByText('That workspace is no longer available.', { exact: true }).waitFor()
   assert.equal(await editor.inputValue(), 'draft during registry refresh\n')
   console.log('PASS confirming a workspace removed during refresh preserves the draft')
