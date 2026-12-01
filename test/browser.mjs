@@ -513,6 +513,36 @@ try {
   assert.match(await diffRows.first().innerText(), /old rule 0$/)
   console.log('PASS large diffs stay navigable with a bounded number of rendered rows')
 
+  registeredWorkspaces = [fixtureWorkspace]
+  content = 'first line\r\nsecond line\r\n'
+  version = 'crlf-v1'
+  await page.goto(origin)
+  await editor.fill('first line\nsecond line\n')
+  await editor.press('Control+Home')
+  await editor.press('ArrowRight')
+  await editor.press('x')
+  await editor.press('y')
+  assert.equal(await editor.inputValue(), 'fxyirst line\nsecond line\n')
+  await editor.fill('first line edited\nsecond line\n')
+  await editor.fill('first line\nsecond line\n')
+  assert.equal(await saveButton.isEnabled(), false, 'restoring the original text should clear the dirty state')
+  await editor.fill('first line edited\nsecond line\n')
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  assert.equal(content, 'first line edited\r\nsecond line\r\n')
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS editing a CRLF file preserves newlines and correctly clears reverted changes')
+
+  content = 'first line\r\nsecond line\nthird line\r\nfourth line\r'
+  version = 'mixed-endings-v1'
+  await page.goto(origin)
+  await editor.fill('first line\ninserted\nsecond line edited\nthird line\nfourth line\n')
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  assert.equal(content, 'first line\r\ninserted\r\nsecond line edited\nthird line\r\nfourth line\r')
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS editing mixed line endings preserves existing separators')
+
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
   console.log('DOM:', await page.locator('body').innerText().then(value => value.slice(0, 2000)).catch(() => '(page unavailable)'))
