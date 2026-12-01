@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { registerRoutes } from '../lib/index.js'
+import { SOURCE_CAP } from '../lib/scopes.js'
 
 const BASE = '/api/agents-desk'
 
@@ -647,6 +648,50 @@ test('the editor rejects a directory at a candidate path', async () => {
   const response = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
   assert.equal(response.status, 400)
   assert.equal(response.json.code, 'path/not-file')
+})
+
+test('saving and rolling back report when the active file has become a directory', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const backup = `${path}.bak-20260101-000000`
+  const host = createHost({ services: { fs: fakeFs(), workspaceRegistry: registry([cwd]) }, homes })
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  await fsPromises.unlink(path)
+  await mkdir(path)
+  await writeFile(backup, 'previous rules\n')
+  const body = { cwd, path, version: opened.json.version }
+
+  const save = await host.call('POST', `${BASE}/file`, { body: { ...body, content: 'replacement\n' } })
+  const rollback = await host.call('POST', `${BASE}/rollback`, { body: { ...body, backup } })
+  for (const result of [save, rollback]) {
+    assert.equal(result.status, 400)
+    assert.equal(result.json.code, 'path/not-file')
+  }
+  assert.ok((await statNode(path)).isDirectory())
+})
+
+test('a stale save skips reading the replacement file for a backup', async () => {
+  const { cwd, homes } = await fixture()
+  const path = join(cwd, 'AGENTS.md')
+  const external = 'x'.repeat(SOURCE_CAP + 1)
+  const baseFs = fakeFs()
+  let reads = 0
+  const fs = { ...baseFs, async readText(target) {
+    if (target.targetKey === path) reads += 1
+    return baseFs.readText(target)
+  } }
+  const host = createHost({ services: { fs, workspaceRegistry: registry([cwd]) }, homes })
+  const opened = await host.call('GET', `${BASE}/file`, { query: { cwd, path } })
+  assert.equal(reads, 1)
+  await writeFile(path, external)
+
+  const save = await host.call('POST', `${BASE}/file`, {
+    body: { cwd, path, content: 'editor draft\n', version: opened.json.version },
+  })
+  assert.equal(save.status, 409)
+  assert.equal(save.json.code, 'version/stale')
+  assert.equal(reads, 1, 'the stale write must fail before reading the new content')
+  assert.equal((await statNode(path)).size, Buffer.byteLength(external))
 })
 
 test('the editor reports a failed stat instead of offering to create the file', async () => {
