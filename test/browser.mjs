@@ -568,6 +568,16 @@ try {
   await saveButton.click()
   await page.getByText('Saved', { exact: true }).waitFor()
   assert.equal(content, 'first line\r\ninserted\r\nsecond line edited\nthird line\r\nfourth line\r')
+
+  content = 'first line\rsecond line\nthird line\n'
+  version = 'adjacent-endings-v1'
+  await page.goto(origin)
+  const adjacentEndings = 'first line\n\nthird line\n'
+  await editor.fill(adjacentEndings)
+  assert.equal(await editor.inputValue(), adjacentEndings)
+  await saveButton.click()
+  await page.getByText('Saved', { exact: true }).waitFor()
+  assert.equal(content, 'first line\r\r\nthird line\n')
   assert.deepEqual(pageErrors, [])
   console.log('PASS editing mixed line endings preserves existing separators')
 
