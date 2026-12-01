@@ -335,9 +335,13 @@ try {
   await viewDiff.waitFor()
   console.log('PASS leaving history cancels the pending diff and returns to the list')
 
-  await page.route('**/api/agents-desk/history/diff?*', route => route.fulfill({ json: {} }), { times: 1 })
-  await viewDiff.click()
-  await page.getByRole('alert').getByText('Invalid response from the host', { exact: true }).waitFor()
+  const invalidHostResponse = page.getByRole('alert').getByText('Invalid response from the host', { exact: true })
+  for (const json of [{}, { hunks: [{}] }]) {
+    await page.route('**/api/agents-desk/history/diff?*', route => route.fulfill({ json }), { times: 1 })
+    await viewDiff.click()
+    await invalidHostResponse.waitFor()
+    if (!json.hunks) await page.getByRole('tabpanel').getByRole('button', { name: 'Close', exact: true }).click()
+  }
   await page.getByRole('button', { name: 'Retry', exact: true }).click()
   await page.getByText('No difference from the current content', { exact: true }).waitFor()
   console.log('PASS malformed diff responses stay recoverable in history')
@@ -513,12 +517,14 @@ try {
   console.log('PASS confirming a workspace removed during refresh preserves the draft')
 
   await page.getByRole('button', { name: 'Discard changes', exact: true }).click()
-  await page.route('**/api/agents-desk/generate', route => route.fulfill({ json: {} }), { times: 1 })
-  await page.getByRole('button', { name: 'Draft with model', exact: true }).click()
-  await page.getByRole('alert').getByText('Generation failed: Invalid response from the host', { exact: true }).waitFor()
-  assert.equal(await page.getByRole('button', { name: 'Apply draft', exact: true }).count(), 0)
-  assert.equal(await editor.inputValue(), 'other rules\n')
-  console.log('PASS malformed model responses cannot produce an empty replacement')
+  for (const json of [{}, { draft: 'model proposal', hunks: [{}] }]) {
+    await page.route('**/api/agents-desk/generate', route => route.fulfill({ json }), { times: 1 })
+    await page.getByRole('button', { name: 'Draft with model', exact: true }).click()
+    await page.getByRole('alert').getByText('Generation failed: Invalid response from the host', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('button', { name: /Apply (?:whole draft|selected)/, exact: true }).count(), 0)
+    assert.equal(await editor.inputValue(), 'other rules\n')
+  }
+  console.log('PASS malformed model responses leave the editor intact')
 
   const largeDiff = diffHunks(Array.from({ length: 6000 }, (_, index) => `old rule ${index}\n`).join(''), 'current rule\n')
   await page.route('**/api/agents-desk/history/diff?*', route => route.fulfill({ json: { hunks: largeDiff } }), { times: 1 })
@@ -582,6 +588,34 @@ try {
   assert.equal(await chainTab.getAttribute('aria-selected'), 'true')
   assert.deepEqual(pageErrors, [])
   console.log('PASS initial file discovery keeps the tab selected while loading')
+
+  const retry = page.getByRole('button', { name: 'Retry', exact: true })
+  await page.route('**/api/agents-desk/chain?*', route => route.fulfill({ json: { rows: [null], dynamic: [] } }), { times: 1 })
+  await page.getByRole('button', { name: 'Refresh effective chain', exact: true }).click()
+  await invalidHostResponse.waitFor()
+  await retry.click()
+  await page.getByRole('progressbar', { name: 'Rendered budget usage' }).waitFor()
+  await invalidHostResponse.waitFor({ state: 'hidden' })
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS malformed chain rows report a recoverable error')
+
+  await page.route('**/api/agents-desk/scopes?*', route => route.fulfill({ json: { scopes: [null] } }), { times: 1 })
+  await refreshWorkspace.click()
+  await invalidHostResponse.waitFor()
+  await retry.click()
+  await invalidHostResponse.waitFor({ state: 'hidden' })
+  await editorTab.click()
+  assert.equal(await editor.inputValue(), content.replace(/\r\n?/g, '\n'))
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS malformed scope rows preserve the current editor and can be retried')
+
+  await page.route('**/api/agents-desk/history?*', route => route.fulfill({ json: { backups: [null] } }), { times: 1 })
+  await historyTab.click()
+  await invalidHostResponse.waitFor()
+  await retry.click()
+  await viewDiff.waitFor()
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS malformed history rows report a recoverable error')
 
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
