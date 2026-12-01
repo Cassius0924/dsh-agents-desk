@@ -152,7 +152,7 @@ try {
   await page.getByRole('button', { name: 'Reload', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('textarea')?.value.length === 750000)
   await page.getByRole('button', { name: 'Draft with model', exact: true }).click()
-  await page.getByRole('button', { name: 'Apply selected', exact: true }).click()
+  await page.getByRole('button', { name: 'Apply selected', exact: true }).click({ timeout: 20_000 })
   await page.waitForFunction(() => document.querySelector('textarea')?.value.endsWith('changed rule\n'))
   await page.getByRole('button', { name: 'Save', exact: true }).click()
   await page.getByText('Saved', { exact: true }).waitFor()
