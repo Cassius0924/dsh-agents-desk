@@ -565,6 +565,24 @@ try {
   assert.deepEqual(pageErrors, [])
   console.log('PASS editing mixed line endings preserves existing separators')
 
+  const delayedScopes = Promise.withResolvers()
+  await page.route('**/api/agents-desk/scopes?*', async route => {
+    await delayedScopes.promise
+    return route.fulfill({ json: { scopes: [scope(path, 'AGENTS.md')] } })
+  }, { times: 1 })
+  const discovery = page.waitForRequest(r => new URL(r.url()).pathname === '/api/agents-desk/scopes')
+  await page.goto(origin)
+  await discovery
+  const chainTab = page.getByRole('tab', { name: /Effective chain/ })
+  await chainTab.click()
+  const defaultFileRead = page.waitForResponse(r => new URL(r.url()).pathname === '/api/agents-desk/file')
+  delayedScopes.resolve()
+  await defaultFileRead
+  await page.getByRole('button', { name: 'Select a file', exact: true }).getByText('AGENTS.md', { exact: true }).waitFor()
+  assert.equal(await chainTab.getAttribute('aria-selected'), 'true')
+  assert.deepEqual(pageErrors, [])
+  console.log('PASS initial file discovery keeps the tab selected while loading')
+
 } catch (error) {
   console.log('ORIGINAL ERROR:', error.message)
   console.log('DOM:', await page.locator('body').innerText().then(value => value.slice(0, 2000)).catch(() => '(page unavailable)'))
